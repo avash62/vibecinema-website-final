@@ -102,6 +102,23 @@ async def cache_get(session: AsyncSession | None, key: str) -> Any | None:
     return None
 
 
+async def cache_snapshot(session: AsyncSession | None, key: str) -> tuple[Any | None, bool]:
+    """Return a previous payload even after expiry; expiry still controls refresh."""
+    if session is None:
+        return None, False
+    try:
+        entry = await session.get(CacheEntry, key)
+        payload = entry.payload if entry is not None else None
+        fresh = entry is not None and _aware(entry.expires_at) > now()
+        if fresh:
+            entry.hit_count = (entry.hit_count or 0) + 1
+        await session.commit()
+        return payload, fresh
+    except Exception:
+        await session.rollback()
+        return None, False
+
+
 async def cache_set(session: AsyncSession | None, key: str, endpoint: str, payload: Any, ttl_seconds: int) -> None:
     """Store a fresh payload and restart its interval. ttl_seconds == 0 means do not store."""
     if session is None or ttl_seconds <= 0:
