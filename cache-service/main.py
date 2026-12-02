@@ -6,6 +6,8 @@ import logging
 import os
 import httpx
 import sys
+import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -50,6 +52,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     if missing:
         log.warning("Cache service is NOT ready; missing: %s", ", ".join(missing))
     yield
+    await stop_analysis_jobs()
     if engine is not None:
         await engine.dispose()
 
@@ -70,19 +73,19 @@ Session = Depends(get_session)
 
 # ---- single-flight: concurrent identical requests share one upstream fetch -------------------
 _inflight: dict[str, asyncio.Future[Any]] = {}
-_analysis_slots = asyncio.Semaphore(1)
-
 
 async def single_flight(key: str, factory: Callable[[], Awaitable[Any]]) -> Any:
     existing = _inflight.get(key)
-    if existing is not None:
-        return await asyncio.shield(existing)
-    future = asyncio.ensure_future(factory())
-    _inflight[key] = future
-    try:
-        return await future
-    finally:
-        _inflight.pop(key, None)
+    if existing is None:
+        existing = asyncio.ensure_future(factory())
+        _inflight[key] = existing
+        def done(task):
+            if _inflight.get(key) is task:
+                _inflight.pop(key, None)
+            if not task.cancelled():
+                task.exception()  # retrieve errors even if the original caller disconnected
+        existing.add_done_callback(done)
+    return await asyncio.shield(existing)
 
 
 # ---- persistence helpers ---------------------------------------------------------------------
@@ -148,37 +151,180 @@ async def fetch_movie_details(tmdb_id: int) -> dict[str, Any]:
 
 async def load_details(session: AsyncSession | None, tmdb_id: int) -> dict[str, Any]:
     key = f"movie:{tmdb_id}:details"
-    return await single_flight(key, lambda: cache.cached(
-        session, key, "movie-details",
-        lambda m: cache.dynamic_ttl(cache.DETAILS_TTL, m.get("release_date"), m.get("popularity")),
-        lambda: fetch_movie_details(tmdb_id),
-    ))
+    async def run():
+        # The shared task owns its DB session; no request-scoped session can close underneath it.
+        async def read(db):
+            return await cache.cached(db, key, "movie-details",
+                lambda m: cache.dynamic_ttl(cache.DETAILS_TTL, m.get("release_date"), m.get("popularity")),
+                lambda: fetch_movie_details(tmdb_id))
+        if session_factory is None:
+            return await read(None)
+        async with session_factory() as db:
+            return await read(db)
+    return await single_flight(key, run)
+
+
+# ---- bounded, shared review jobs -------------------------------------------------------------
+# One active model job per process. Newly opened movies jump ahead of recent queued jobs;
+# after 60 seconds a queued job gains FIFO priority. Running jobs are never interrupted.
+MAX_QUEUED_JOBS = 8
+MAX_FINISHED_JOBS = 24
+FINISHED_JOB_TTL = 900
+_jobs: dict[str, dict[str, Any]] = {}
+_active_movies: dict[int, str] = {}
+_worker: asyncio.Task | None = None
+
+
+def _job_view(job):
+    return {k: job[k] for k in ("job_id", "movie_id", "state", "processed", "total", "analysis", "stale", "revision", "error")}
+
+
+def _update_job(job, **values):
+    job.update(values)
+    job["revision"] += 1
+
+
+def _prune_jobs():
+    finished = sorted((j for j in _jobs.values() if j["state"] in ("complete", "error")), key=lambda j: j["finished"])
+    for index, j in enumerate(finished):
+        if time.monotonic() - j["finished"] > FINISHED_JOB_TTL or index < len(finished) - MAX_FINISHED_JOBS:
+            _jobs.pop(j["job_id"], None)
+
+
+async def _previous_analysis(session, movie):
+    key = f"movie:{movie['id']}:analysis:v2"
+    ttl = cache.analysis_ttl(movie.get("release_date"), movie.get("popularity"))
+    previous, fresh = await cache.cache_snapshot(session, key)
+    if ttl == 0:
+        fresh = False  # release-window policy is still always refresh
+    if (not previous or not previous.get("comments_used")) and session is not None:
+        try:
+            record = await session.get(MovieRecord, movie["id"])
+            old = (record.data or {}).get("analysis") if record else None
+            await session.commit()
+            if old and old.get("pipeline_version") == 2 and old.get("comments_used"):
+                # MovieRecord stores the last successful result, even on bypass dates.
+                previous, fresh = old, False
+        except Exception:
+            await session.rollback()
+    if previous and previous.get("pipeline_version") != 2:
+        previous, fresh = None, False
+    return previous, fresh
+
+
+async def _run_job(job):
+    movie = job["movie"]
+    tmdb_id = movie["id"]
+    ttl = cache.analysis_ttl(movie.get("release_date"), movie.get("popularity"))
+    old = job["analysis"] if job["stale"] else None
+    started = time.monotonic()
+    loop = asyncio.get_running_loop()
+    try:
+        _update_job(job, state="collecting")
+        comments, errors = await collect_review_comments(movie.get("title") or "", movie.get("release_date"), tmdb_id)
+        _update_job(job, state="analyzing", total=len(comments))
+        def progress(snapshot, processed, total):
+            loop.call_soon_threadsafe(_update_job_progress, job, snapshot, processed, total)
+        result = await asyncio.to_thread(analyze, comments, errors, progress)
+        # If upstream collection failed, never destroy a useful previous analysis.
+        if old and old.get("comments_used") and not result.get("comments_used") and errors:
+            _update_job(job, state="error", analysis=old, stale=True, error="Fresh reviews are unavailable; showing the last completed analysis.")
+            return
+        _update_job(job, state="saving", processed=len(comments), analysis=result, stale=False)
+        if session_factory is not None:
+            async with session_factory() as db:
+                await persist_comments(db, tmdb_id, comments)
+                await persist_movie(db, movie, result)
+                if ttl:
+                    await cache.cache_set(db, f"movie:{tmdb_id}:analysis:v2", "review-analysis", result,
+                        ttl if result.get("comments_used") else settings.cache_min_ttl_seconds)
+        _update_job(job, state="complete", analysis=result, stale=False, processed=len(comments))
+        logging.getLogger("uvicorn.error").info("review job movie=%s comments=%s used=%s seconds=%.2f", tmdb_id, len(comments), result.get("comments_used"), time.monotonic()-started)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.warning("Review job movie=%s failed: %s", tmdb_id, type(exc).__name__)
+        _update_job(job, state="error", analysis=old or job["analysis"], stale=bool(old), error="Review processing failed. Reopen this movie to retry.")
+    finally:
+        if job["state"] not in ("complete", "error"):
+            _update_job(job, state="error", error="Review processing was interrupted. Reopen to retry.")
+        job["finished"] = time.monotonic()
+        job["done"].set()
+        _active_movies.pop(tmdb_id, None)
+        _prune_jobs()
+
+
+def _update_job_progress(job, snapshot, processed, total):
+    if job["state"] != "analyzing":
+        return
+    # Keep the previous COMPLETE score visible until fresh processing finishes.
+    _update_job(job, processed=processed, total=total, **({} if job["stale"] else {"analysis":snapshot}))
+
+
+async def _drain_jobs():
+    global _worker
+    try:
+        while True:
+            queued = [j for j in _jobs.values() if j["state"] == "queued"]
+            if not queued:
+                return
+            aged = [j for j in queued if time.monotonic() - j["created"] >= 60]
+            job = min(aged, key=lambda j:j["created"]) if aged else max(queued, key=lambda j:j["priority"])
+            await _run_job(job)
+    finally:
+        _worker = None
+
+
+async def stop_analysis_jobs():
+    if _worker is not None:
+        _worker.cancel()
+        await asyncio.gather(_worker, return_exceptions=True)
+    for job in _jobs.values():
+        if not job["done"].is_set():
+            job["done"].set()
+    _jobs.clear()
+    _active_movies.clear()
+
+
+async def start_analysis(session, movie):
+    global _worker
+    tmdb_id = movie["id"]
+    _prune_jobs()
+    existing = _jobs.get(_active_movies.get(tmdb_id, ""))
+    if existing:
+        existing["priority"] = time.monotonic()
+        return existing
+    previous, fresh = await _previous_analysis(session, movie)
+    # Recheck after the await: other requests may have started the same movie.
+    existing = _jobs.get(_active_movies.get(tmdb_id, ""))
+    if existing:
+        existing["priority"] = time.monotonic()
+        return existing
+    if fresh:
+        n = previous.get("comments_received", 0)
+        return dict(job_id=None, movie_id=tmdb_id, state="complete", processed=n, total=n, analysis=previous, stale=False, revision=0, error=None)
+    if sum(j["state"] == "queued" for j in _jobs.values()) >= MAX_QUEUED_JOBS:
+        if previous:
+            return dict(job_id=None, movie_id=tmdb_id, state="error", processed=0, total=None, analysis=previous, stale=True, revision=0, error="Review queue is busy. Reopen shortly to refresh.")
+        raise HTTPException(503, "Review queue is busy. Please retry shortly.")
+    now = time.monotonic()
+    job = dict(job_id=uuid.uuid4().hex, movie_id=tmdb_id, movie=movie, state="queued", processed=0, total=None,
+               analysis=previous, stale=bool(previous), revision=0, error=None, created=now, priority=now, done=asyncio.Event())
+    _jobs[job["job_id"]] = job
+    _active_movies[tmdb_id] = job["job_id"]
+    if _worker is None or _worker.done():
+        _worker = asyncio.create_task(_drain_jobs())
+    return job
 
 
 async def load_analysis(session: AsyncSession | None, movie: dict[str, Any]) -> dict[str, Any]:
-    tmdb_id = movie["id"]
-    key = f"movie:{tmdb_id}:analysis:v2"
-    ttl = cache.analysis_ttl(movie.get("release_date"), movie.get("popularity"))
-
-    async def fetch() -> dict[str, Any]:
-        comments, errors = await collect_review_comments(movie.get("title") or "", movie.get("release_date"), tmdb_id)
-        await persist_comments(session, tmdb_id, comments)
-        try:
-            async with _analysis_slots:
-                analysis = await asyncio.to_thread(analyze, comments, errors)
-        except HTTPException:
-            raise
-        except Exception as exc:  # show the real cause instead of a bare 500
-            log.exception("Sentiment analysis failed")
-            raise HTTPException(status_code=503, detail=f"{type(exc).__name__}: {exc}")
-        await persist_movie(session, movie, analysis)
-        return analysis
-
-    if ttl == 0:  # released within 2 days: bypass the analysis cache
-        return await single_flight(f"{key}:bypass", fetch)
-    # A failed/empty collection is only kept for the minimum TTL so it is retried soon.
-    ttl_for = lambda a: ttl if a.get("comments_used") else settings.cache_min_ttl_seconds
-    return await single_flight(key, lambda: cache.cached(session, key, "review-analysis", ttl_for, fetch))
+    """Legacy endpoints keep their original final-result shape and share the same jobs."""
+    job = await start_analysis(session, movie)
+    if job.get("done") is not None:
+        await job["done"].wait()
+    if job["state"] == "complete" or job.get("stale"):
+        return job["analysis"]
+    raise HTTPException(503, job.get("error") or "Review processing unavailable")
 
 
 # ---- routes ----------------------------------------------------------------------------------
@@ -262,6 +408,21 @@ async def discover(genre: int | None = Query(None, ge=1, le=99999), year: int | 
 @router.get("/movies/{movie_id}")
 async def movie_details(movie_id: int, session: AsyncSession | None = Session) -> dict[str, Any]:
     return await load_details(session, movie_id)
+
+
+@router.get("/movies/{movie_id}/analysis-progress")
+async def movie_analysis_start(movie_id: int, session: AsyncSession | None = Session):
+    job = await start_analysis(session, await load_details(session, movie_id))
+    return JSONResponse(_job_view(job), headers={"Cache-Control":"no-store"})
+
+
+@router.get("/movies/{movie_id}/analysis-progress/{job_id}")
+async def movie_analysis_progress(movie_id: int, job_id: str):
+    _prune_jobs()
+    job = _jobs.get(job_id)
+    if not job or job["movie_id"] != movie_id:
+        raise HTTPException(404, "Review job expired; reopen to restart.")
+    return JSONResponse(_job_view(job), headers={"Cache-Control":"no-store"})
 
 
 @router.get("/movies/{movie_id}/analysis")
