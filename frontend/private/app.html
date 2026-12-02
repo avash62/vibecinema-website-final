@@ -5811,7 +5811,7 @@
 
     async function movieApi(path) {
       const response = await fetch(apiUrl(path), {headers:{Accept:"application/json"}});
-      if (!response.ok) throw new Error(`Movie service (${response.status})`);
+      if (!response.ok) { const error=new Error(`Movie service (${response.status})`); error.status=response.status; throw error; }
       return response.json();
     }
     const listLabels = {popular:"Popular right now", "now-playing":"Now playing", upcoming:"Upcoming movies", "top-rated":"Top rated"};
@@ -5949,7 +5949,7 @@
       }catch(error){liveRegion.textContent=error.message;alert('Collection could not be updated. Please retry.');}finally{saveBusy=false;saveToCollectionButton.disabled=false;}
     }
 
-    function renderMediaIntelligence(movie, analysis, reviews, errorMessage="") {
+    function renderMediaIntelligence(movie, analysis, reviews, errorMessage="", progress=null) {
       const reviewItems = Array.isArray(reviews) ? reviews.filter(Boolean) : [];
       const positiveReviews = Array.isArray(analysis?.positive_reviews) ? analysis.positive_reviews.filter(Boolean).slice(0, 12) : [];
       const negativeReviews = Array.isArray(analysis?.negative_reviews) ? analysis.negative_reviews.filter(Boolean).slice(0, 12) : [];
@@ -5987,15 +5987,32 @@
       const reasonText=b=>Object.entries(b.removed_by_reason||{}).map(([k,v])=>`${reasons[k]||k}: ${v}`).join(" · ");
       const counts=b=>`${b.received} collected · ${b.used} used · ${b.removed} removed · ${b.positive} positive · ${b.negative} negative`;
       const breakdown=f?`<details class="media-intelligence__review-box" open><summary>Comment filtering breakdown</summary><p>${escapeHtml(counts(f))}</p><p>${escapeHtml(reasonText(f))}</p><p>${f.emoji_cleaned} comments had emoji/symbols stripped (may still be used). ${f.submitted_to_model} submitted to model.</p><details><summary>By aspect</summary><p>Comments may mention multiple aspects; each aspect inherits the whole-comment sentiment.</p>${Object.entries(analysis.aspects||{}).map(([name,b])=>`<p><strong>${escapeHtml(name)}</strong>: ${escapeHtml(counts(b))}<br>${escapeHtml(reasonText(b))}</p>`).join("")}</details><details><summary>By review video</summary>${Object.entries(analysis.videos||{}).map(([name,b])=>`<p><strong>${escapeHtml(name)}</strong>: ${escapeHtml(counts(b))}<br>${escapeHtml(reasonText(b))}</p>`).join("")}</details></details>`:"";
-      const oldTrailer=mediaIntelligenceContent.querySelector('iframe');
-      const status=errorMessage?`<p role="status">Reviews could not load: ${escapeHtml(errorMessage)}. Close and reopen the movie to retry.</p>`:!analysis?'<p class="vibe-review-loading" role="status" aria-live="polite"><span aria-hidden="true"></span> Loading YouTube reviews and analyzing comments…</p>':`<p><strong>${escapeHtml(verdict)}</strong></p><div class="media-intelligence__chips">${chips}</div>${breakdown}${reviewBox}`;
-      mediaIntelligenceContent.innerHTML=`${poster}${movieContext}${trailer}${status}`;
-      const replacement=mediaIntelligenceContent.querySelector('iframe');if(oldTrailer&&replacement&&oldTrailer.getAttribute('src')===replacement.getAttribute('src'))replacement.replaceWith(oldTrailer);
+      const running=progress && !["complete","error"].includes(progress.state);
+      let progressText="";
+      if(running){
+        const stage={queued:"Queued for review analysis…",collecting:"Fetching YouTube review comments…",analyzing:`Analyzing comments: ${progress.processed||0} / ${progress.total??"?"}`,saving:"Analysis complete; saving results…"}[progress.state]||"Loading reviews…";
+        const qualifier=progress.stale?" Showing the last completed analysis while fresh reviews are processed.":analysis?" Preliminary results — the score may change.":"";
+        const bar=Number.isFinite(progress.total)&&progress.total>0?`<progress aria-label="Comments processed" max="${progress.total}" value="${Math.min(progress.processed||0,progress.total)}" style="width:100%"></progress>`:"";
+        progressText=`<p class="vibe-review-loading" role="status" aria-live="polite"><span aria-hidden="true"></span> ${escapeHtml(stage+qualifier)}</p>${bar}`;
+      }
+      const message=errorMessage || (progress?.state==="error"?progress.error:"");
+      const errorStatus=message?`<p role="status">${escapeHtml(message)}${analysis&&!progress?.stale?" Partial results only.":""} Close and reopen the movie to retry.</p>`:"";
+      const results=analysis?`<p><strong>${escapeHtml(verdict)}</strong>${progress?.stale?" · Previous analysis":running||message?" · Preliminary analysis":""}</p><div class="media-intelligence__chips">${chips}</div>${breakdown}${reviewBox}`:"";
+      const status=progressText+errorStatus+results || '<p class="vibe-review-loading" role="status" aria-live="polite"><span aria-hidden="true"></span> Loading YouTube reviews and analyzing comments…</p>';
+      // Update only the review section while polling. Never rebuild a playing iframe.
+      let section=mediaIntelligenceContent.querySelector('[data-vibe-review-panel]');
+      if(!section || section.dataset.movieId!==String(movie?.id)){
+        mediaIntelligenceContent.innerHTML=`${poster}${movieContext}${trailer}<div data-vibe-review-panel data-movie-id="${escapeHtml(String(movie?.id))}"></div>`;
+        section=mediaIntelligenceContent.querySelector('[data-vibe-review-panel]');
+      }
+      const detailStates=Array.from(section.querySelectorAll('details')).map(d=>d.open);
+      section.innerHTML=status;
+      section.querySelectorAll('details').forEach((d,i)=>{if(i<detailStates.length)d.open=detailStates[i];});
     }
 
     let reviewRequest=0;
     async function loadMediaIntelligence(book) {
-      const request=++reviewRequest; let movie=null;
+      const request=++reviewRequest; let movie=null, lastProgress=null;
       mediaIntelligenceContent.innerHTML = '<p class="vibe-review-loading" role="status"><span aria-hidden="true"></span> Loading movie details and YouTube reviews…</p>';
       if (!book.tmdb_id) {
         mediaIntelligenceContent.innerHTML = "<p>This cover has no live movie ID yet.</p>";
@@ -6005,9 +6022,32 @@
         movie = await movieApi(`/api/movies/${book.tmdb_id}`);
         if (request!==reviewRequest || activeBook?.data !== book) return;
         renderMediaIntelligence(movie, null, []);
-        const analysis = await movieApi(`/api/movies/${book.tmdb_id}/analysis`);
-        if (request!==reviewRequest || activeBook?.data !== book) return;
-        if (analysis.source !== "youtube") throw new Error("Unexpected review source");
+        const endpoint=`/api/movies/${book.tmdb_id}/analysis-progress`;
+        const current=()=>request===reviewRequest && activeBook?.data===book;
+        const until=Date.now()+20*60*1000;
+        let progress=await movieApi(endpoint), retries=0, restarted=false, renderedRevision=-1, renderedJob=null;
+        while(current()){
+          lastProgress=progress;
+          if(progress.revision!==renderedRevision || progress.job_id!==renderedJob){
+            renderMediaIntelligence(movie,progress.analysis,[],"",progress);
+            renderedRevision=progress.revision;renderedJob=progress.job_id;
+          }
+          if(progress.state==="error") return;
+          if(progress.state==="complete") break;
+          if(Date.now()>until) throw new Error("Review analysis is taking longer than expected. Reopen to check progress");
+          await new Promise(resolve=>setTimeout(resolve,2500));
+          if(!current()) return;
+          try{
+            progress=await movieApi(`${endpoint}/${progress.job_id}`);
+            retries=0;
+          }catch(error){
+            if(error.status===404&&!restarted){restarted=true;progress=await movieApi(endpoint);continue;}
+            if(++retries>=4)throw error;
+          }
+        }
+        if(!current())return;
+        const analysis=progress.analysis;
+        if (analysis?.source !== "youtube") throw new Error("Unexpected review source");
         const full={movie,analysis}; const youtubeReviews=[];
         const positiveReviews = Array.isArray(analysis.positive_reviews) ? analysis.positive_reviews.filter(Boolean).slice(0, 12) : [];
         const negativeReviews = Array.isArray(analysis.negative_reviews) ? analysis.negative_reviews.filter(Boolean).slice(0, 12) : [];
@@ -6036,7 +6076,7 @@
           trailerButton.hidden = false;
         }
       } catch (error) {
-        if(request===reviewRequest && activeBook?.data===book){if(movie)renderMediaIntelligence(movie,null,[],error.message);else mediaIntelligenceContent.innerHTML=`<p role="status">Movie details could not load: ${escapeHtml(error.message)}. Reopen to retry.</p>`;}
+        if(request===reviewRequest && activeBook?.data===book){if(movie)renderMediaIntelligence(movie,lastProgress?.analysis||null,[],error.message,lastProgress?{...lastProgress,state:"error"}:null);else mediaIntelligenceContent.innerHTML=`<p role="status">Movie details could not load: ${escapeHtml(error.message)}. Reopen to retry.</p>`;}
       }
     }
 
