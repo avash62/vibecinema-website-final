@@ -234,9 +234,9 @@ export function createApp({ pool, mailer, env = process.env, createAuth = create
   }
 
   const pending = new Map();
-  async function proxyJson(req, res, endpoint) {
+  async function proxyJson(req, res, endpoint, { fresh = false } = {}) {
     try {
-      const hit = cacheGet(endpoint);
+      const hit = fresh ? null : cacheGet(endpoint);
       if (hit) return res.status(hit.status).type(hit.contentType).send(hit.body);
       let task = pending.get(endpoint);
       if (!task) {
@@ -245,7 +245,7 @@ export function createApp({ pool, mailer, env = process.env, createAuth = create
         pending.set(endpoint, task);
       }
       const result = await task;
-      cacheSet(endpoint, result);
+      if (!fresh) cacheSet(endpoint, result);
       res.status(result.status).type(result.contentType).send(result.body);
     } catch (error) {
       const status = error.status && error.status < 600 ? error.status : 502;
@@ -292,6 +292,13 @@ export function createApp({ pool, mailer, env = process.env, createAuth = create
     proxyJson(req,res,`/api/movies/discover?${q}`);
   });
   const validId = (req, res, next) => (/^\d{1,10}$/.test(req.params.id) ? next() : res.status(400).json({ error: "Invalid movie id." }));
+  // Progress responses change every few seconds. Never store them in the RAM cache.
+  app.get('/api/movies/:id/analysis-progress', validId, (req,res) =>
+    proxyJson(req,res,`/api/movies/${req.params.id}/analysis-progress`,{fresh:true}));
+  app.get('/api/movies/:id/analysis-progress/:job', validId, (req,res) => {
+    if (!/^[a-f0-9]{32}$/.test(req.params.job)) return res.status(400).json({error:'Invalid review job.'});
+    proxyJson(req,res,`/api/movies/${req.params.id}/analysis-progress/${req.params.job}`,{fresh:true});
+  });
   for (const suffix of ["full", "analysis", "reviews", "trailer", "recommendations"]) {
     app.get(`/api/movies/:id/${suffix}`, validId, (req, res) => proxyJson(req, res, `/api/movies/${req.params.id}/${suffix}`));
   }
