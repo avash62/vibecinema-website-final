@@ -1,6 +1,7 @@
 """TMDB and YouTube clients."""
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import httpx
@@ -85,30 +86,37 @@ async def collect_review_comments(title: str, release_date: str | None, tmdb_id:
         return [], {"youtube": "YouTube search is unavailable right now"}
     if search.status_code >= 400:
         return [], {"youtube": "YouTube search failed (quota or key problem)"}
-    video_ids = [i.get("id", {}).get("videoId") for i in search.json().get("items", [])]
+    video_ids = list(dict.fromkeys(i.get("id", {}).get("videoId") for i in search.json().get("items", []) if i.get("id", {}).get("videoId")))
     comments: list[dict[str, Any]] = []
     used = 0
-    for video_id in filter(None, video_ids):
-        if used >= max_videos:
-            break
+
+    # At most three comment requests in flight. Keep original search order,
+    # use at most six successful videos, and try replacements for unavailable videos.
+    async def collect_one(video_id, client):
         try:
-            response = await _youtube("commentThreads", {"part": "snippet", "videoId": video_id, "maxResults": 100, "textFormat": "plainText", "order": "relevance"})
-        except httpx.HTTPError:
-            errors[video_id] = "Comments could not be loaded for one review video"
-            continue
-        if response.status_code >= 400:
-            errors[video_id] = "Comments are unavailable for one review video"
-            continue  # skip unavailable comment threads
-        used += 1
-        for item in response.json().get("items", []):
-            snippet = item.get("snippet", {}).get("topLevelComment", {}).get("snippet", {})
-            if not item.get("id") or not snippet.get("textDisplay"):
-                continue
-            comments.append({
-                "id": item["id"], "tmdb_id": tmdb_id, "video_id": video_id,
-                "author_name": snippet.get("authorDisplayName"), "text": snippet.get("textDisplay", ""),
-                "like_count": snippet.get("likeCount", 0), "published_at": snippet.get("publishedAt"), "data": item,
-            })
+            response = await client.get(f"{YOUTUBE_BASE}/commentThreads", params={"key": settings.youtube_api_key, "part": "snippet", "videoId": video_id, "maxResults": 100, "textFormat": "plainText", "order": "relevance"})
+            if response.status_code >= 400:
+                return video_id, None, "Comments are unavailable for one review video"
+            rows = []
+            for item in response.json().get("items", [])[:100]:
+                snippet = item.get("snippet", {}).get("topLevelComment", {}).get("snippet", {})
+                if item.get("id") and snippet.get("textDisplay"):
+                    rows.append({"id": item["id"], "tmdb_id": tmdb_id, "video_id": video_id, "author_name": snippet.get("authorDisplayName"), "text": snippet["textDisplay"], "like_count": snippet.get("likeCount", 0), "published_at": snippet.get("publishedAt"), "data": item})
+            return video_id, rows, None
+        except (httpx.HTTPError, ValueError, TypeError):
+            return video_id, None, "Comments could not be loaded for one review video"
+
+    async with httpx.AsyncClient(timeout=20, limits=httpx.Limits(max_connections=3)) as client:
+        cursor = 0
+        while cursor < len(video_ids) and used < max_videos:
+            batch = video_ids[cursor:cursor + min(3, max_videos - used)]
+            cursor += len(batch)
+            for vid, rows, error in await asyncio.gather(*(collect_one(v, client) for v in batch)):
+                if error:
+                    errors[vid] = error
+                else:
+                    used += 1
+                    comments.extend(rows)
     if not comments and not errors:
         errors["youtube"] = "No review comments were found for this movie"
     return comments, errors
